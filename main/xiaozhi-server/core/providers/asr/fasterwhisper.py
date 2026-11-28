@@ -89,12 +89,19 @@ class ASRProvider(ASRProviderBase):
                 beam_size=self.beam_size,
                 best_of=1,
                 temperature=0.0,
-                vad_filter=False,
+                vad_filter=True,
                 without_timestamps=True,
                 condition_on_previous_text=False,
                 initial_prompt=self.prompt,
             )
-            text = "".join(seg.text for seg in segments).strip()
+            # Descartar segmentos que o próprio modelo considera não-fala ou de
+            # baixa confiança: é assim que o Whisper inventa frases em silêncio.
+            kept = [
+                seg.text for seg in segments
+                if getattr(seg, "no_speech_prob", 0.0) < 0.6
+                and getattr(seg, "avg_logprob", 0.0) > -1.0
+            ]
+            text = "".join(kept).strip()
         except Exception as e:  # noqa: BLE001 — o servidor trata (None, None) como "sem fala"
             logger.bind(tag=TAG).error(f"faster-whisper falhou: {e}", exc_info=True)
             return "", None

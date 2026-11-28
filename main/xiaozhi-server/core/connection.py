@@ -1061,11 +1061,25 @@ class ConnectionHandler:
     # Comparação por "termina em" e não por frase exacta: o ASR costuma colar
     # muletas à frente («open dorme-te», «ok, dorme»). O limite de palavras
     # evita sequestrar frases normais como «porque é que ele dorme mal».
-    _DORMANT_TAILS = (
-        "dorme", "dorme te", "dormir", "cala te", "calar", "silencio", "silêncio",
-        "desliga o ouvido", "para de ouvir", "para de responder",
+    # Alucinações clássicas do Whisper: treinado em vídeos legendados, inventa
+    # créditos de legendas quando o áudio é silêncio ou ruído. Sem este filtro o
+    # Hermes responde a "Transcrição e Legendas por..." e o device fala sozinho.
+    _ASR_HALLUCINATIONS = (
+        "amara.org", "legendas pela comunidade", "transcricao e legendas",
+        "transcrição e legendas", "legendas por", "subtitles by", "transcribed by",
+        "obrigado por assistir", "obrigado por ver", "inscreva-se no canal",
+        "subscribe to", "www.", ".com/",
     )
-    _AWAKE_TAILS = ("acorda", "acordar")
+    _DORMANT_TAILS = (
+        "dorme", "dorme te", "dormir", "dorme agora", "dormir agora",
+        "vai dormir", "vou dormir", "cala te", "cala", "calar", "silencio", "silêncio",
+        "desliga o ouvido", "para de ouvir", "para de responder", "desliga o micro",
+        "sleep",
+    )
+    _AWAKE_TAILS = ("acorda", "acordar", "acorda te", "wake up")
+    # O ASR PT-PT troca a vogal temática («dorme» → «dormo», «dormes»). Olhar
+    # para a raiz apanha as variantes sem alargar a lista palavra a palavra.
+    _DORMANT_STEMS = ("dorm",)
     _MAX_CMD_WORDS = 5
 
     @staticmethod
@@ -1073,6 +1087,14 @@ class ConnectionHandler:
         t = text.lower().replace("-", " ")
         t = re.sub(r"[^\w\sÀ-ÿ]", " ", t)
         return re.sub(r"\s+", " ", t).strip()
+
+    @classmethod
+    def _is_asr_hallucination(cls, query: str) -> bool:
+        """True se a transcrição for um artefacto do Whisper, não fala do utilizador."""
+        t = query.strip().lower()
+        if not t:
+            return True
+        return any(marker in t for marker in cls._ASR_HALLUCINATIONS)
 
     def _handle_local_command(self, query: str) -> bool:
         """Trata comandos de dormir/acordar chamando o MCP do device.
@@ -1090,7 +1112,10 @@ class ConnectionHandler:
         # «cala-te») também passa, mas só se for curto — senão uma frase normal
         # como «o meu gato dorme» desligava o microfone.
         addressed = "hermes" in words
-        if norm.endswith(self._DORMANT_TAILS) and (addressed or len(words) <= 3):
+        # Raiz "dorm" só como primeira palavra e em frase curta: evita apanhar
+        # frases como «não consigo dormir» (a palavra tem de abrir o comando).
+        stem_hit = bool(words) and words[0].startswith(self._DORMANT_STEMS) and len(words) <= 3
+        if (norm.endswith(self._DORMANT_TAILS) or stem_hit) and (addressed or len(words) <= 3):
             # Silencioso de propósito: o efeito é só fechar o ouvido. O LED a
             # apagar é a confirmação — falar aqui seria responder com a boca ao
             # mesmo comando que manda calar.
@@ -1165,6 +1190,10 @@ class ConnectionHandler:
         # Comandos de controlo do device resolvidos localmente, sem LLM: o
         # gateway do Hermes é um agente e ignora `tools` do cliente, por isso um
         # pedido de "dorme" nunca chegaria ao MCP do device por function calling.
+        if query and depth == 0 and self._is_asr_hallucination(query):
+            self.logger.bind(tag=TAG).info(f"ASR alucinou em silêncio, turno ignorado: {query!r}")
+            return
+
         if query and depth == 0 and self._handle_local_command(query):
             return
 
