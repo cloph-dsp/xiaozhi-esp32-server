@@ -1015,6 +1015,14 @@ class ConnectionHandler:
             "type"
         ]
 
+        # O handler de ferramentas tem de existir mesmo em nointent: os comandos
+        # locais (dormir/acordar) chamam o MCP do device por aqui, sem passar
+        # pelo LLM. Antes ficava no fim da função e o `return` do nointent
+        # deixava-o a None.
+        self.func_handler = UnifiedToolHandler(self)
+        if hasattr(self, "loop") and self.loop:
+            asyncio.run_coroutine_threadsafe(self.func_handler._initialize(), self.loop)
+
         # 如果使用 nointent，直接返回
         if intent_type == "nointent":
             return
@@ -1042,22 +1050,104 @@ class ConnectionHandler:
                 self.intent.set_llm(self.llm)
                 self.logger.bind(tag=TAG).info("使用主LLM作为意图识别模型")
 
-        """加载统一工具处理器"""
-        self.func_handler = UnifiedToolHandler(self)
-
-        # 异步初始化工具处理器
-        if hasattr(self, "loop") and self.loop:
-            asyncio.run_coroutine_threadsafe(self.func_handler._initialize(), self.loop)
+        # (o handler de ferramentas já foi criado no início desta função)
 
     def change_system_prompt(self, prompt):
         self.prompt = prompt
         # 更新系统prompt至上下文
         self.dialogue.update_system_message(self.prompt)
 
+    # Comandos de controlo do device (não passam pelo LLM).
+    # Comparação por "termina em" e não por frase exacta: o ASR costuma colar
+    # muletas à frente («open dorme-te», «ok, dorme»). O limite de palavras
+    # evita sequestrar frases normais como «porque é que ele dorme mal».
+    _DORMANT_TAILS = (
+        "dorme", "dorme te", "dormir", "cala te", "calar", "silencio", "silêncio",
+        "desliga o ouvido", "para de ouvir", "para de responder",
+    )
+    _AWAKE_TAILS = ("acorda", "acordar")
+    _MAX_CMD_WORDS = 5
+
+    @staticmethod
+    def _normalize_cmd(text: str) -> str:
+        t = text.lower().replace("-", " ")
+        t = re.sub(r"[^\w\sÀ-ÿ]", " ", t)
+        return re.sub(r"\s+", " ", t).strip()
+
+    def _handle_local_command(self, query: str) -> bool:
+        """Trata comandos de dormir/acordar chamando o MCP do device.
+
+        Devolve True se consumiu o turno (o LLM não é chamado).
+        """
+        norm = self._normalize_cmd(query or "")
+        self.logger.bind(tag=TAG).debug(f"local cmd? {norm!r}")
+        if not norm or len(norm.split()) > self._MAX_CMD_WORDS:
+            return False
+        if norm.endswith(self._DORMANT_TAILS):
+            want, reply = True, "Fico em silêncio. Carrega no Vol+ para me acordares."
+        elif norm.endswith(self._AWAKE_TAILS):
+            want, reply = False, "Estou de volta."
+        else:
+            return False
+
+        if getattr(self, "func_handler", None) is None:
+            self.logger.bind(tag=TAG).warning("sem func_handler: comando local ignorado")
+            return False
+
+        try:
+            data = {
+                "name": "self.set_dormant",
+                "id": f"local-{uuid.uuid4().hex[:8]}",
+                "arguments": json.dumps({"dormant": want}),
+            }
+            future = asyncio.run_coroutine_threadsafe(
+                self.func_handler.handle_llm_function_call(self, data), self.loop
+            )
+            future.result(timeout=5)
+        except Exception as e:
+            self.logger.bind(tag=TAG).warning(f"set_dormant falhou: {e}")
+            return False
+
+        sid = str(uuid.uuid4().hex)
+        self.sentence_id = sid
+        # Mesma sequência do fluxo normal: FIRST(ACTION) abre a frase, o texto
+        # vai como MIDDLE/TEXT e LAST(ACTION) fecha e faz flush. (LAST com TEXT
+        # e sem conteúdo rebentava o _get_segment_text com None.)
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=sid,
+                sentence_type=SentenceType.FIRST,
+                content_type=ContentType.ACTION,
+            )
+        )
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=sid,
+                sentence_type=SentenceType.MIDDLE,
+                content_type=ContentType.TEXT,
+                content_detail=reply,
+            )
+        )
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=sid,
+                sentence_type=SentenceType.LAST,
+                content_type=ContentType.ACTION,
+            )
+        )
+        self.logger.bind(tag=TAG).info(f"comando local: dormir={want}")
+        return True
+
     def chat(self, query, depth=0, speaker=None):
         # speaker: 本轮声纹身份快照，随工具调用下传
         # 保存当前任务的sentence_id到局部变量，避免被新任务覆盖
         current_sentence_id = None
+
+        # Comandos de controlo do device resolvidos localmente, sem LLM: o
+        # gateway do Hermes é um agente e ignora `tools` do cliente, por isso um
+        # pedido de "dorme" nunca chegaria ao MCP do device por function calling.
+        if query and depth == 0 and self._handle_local_command(query):
+            return
 
         if query is not None:
             self.logger.bind(tag=TAG).info(f"大模型收到用户消息: {query}")

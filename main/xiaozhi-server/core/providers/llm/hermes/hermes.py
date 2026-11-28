@@ -167,6 +167,52 @@ class LLMProvider(LLMProviderBase):
     def response_with_functions(
         self, session_id, dialogue, functions=None, **kwargs
     ) -> Generator[tuple, None, None]:
-        """Sem function calling: o Hermes já tem as ferramentas do lado dele."""
-        for token in self.response(session_id, dialogue, **kwargs):
-            yield token, None
+        """Streaming com tool calling.
+
+        `functions` chega já no formato OpenAI (`[{"type":"function",...}]`). O
+        servidor executa a ferramenta no device (MCP) e volta a chamar o modelo
+        com o resultado. Sem isto, ferramentas como `self.set_dormant` nunca são
+        chamadas — a resposta limitava-se a texto.
+        """
+        body = {
+            "model": self.model_name,
+            "messages": self._prepare(dialogue),
+            "stream": True,
+            "max_tokens": int(kwargs.get("max_tokens") or self.max_tokens),
+        }
+        if self.temperature is not None:
+            body["temperature"] = float(self.temperature)
+        if functions:
+            body["tools"] = functions
+            body["tool_choice"] = "auto"
+
+        extra_headers = {}
+        if self.fixed_session:
+            now = time.time()
+            if self._last_turn_at and now - self._last_turn_at > self.session_ttl:
+                self._session_epoch += 1
+                logger.bind(tag=TAG).info(
+                    f"sessão rodada após {int(now - self._last_turn_at)}s de pausa"
+                )
+            self._last_turn_at = now
+            sid = f"{self.session_key}-{self._session_epoch}"
+        else:
+            sid = session_id
+        if sid:
+            extra_headers["X-Hermes-Session-Id"] = str(sid)
+
+        stream = self.client.chat.completions.create(
+            **body, extra_headers=extra_headers or None
+        )
+        try:
+            for chunk in stream:
+                choices = getattr(chunk, "choices", None)
+                if not choices:
+                    continue
+                delta = choices[0].delta
+                content = getattr(delta, "content", None)
+                tool_calls = getattr(delta, "tool_calls", None)
+                if content or tool_calls:
+                    yield content, tool_calls
+        finally:
+            stream.close()
