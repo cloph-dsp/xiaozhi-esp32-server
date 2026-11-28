@@ -88,6 +88,8 @@ class LLMProvider(LLMProviderBase):
         # pré-preenchido de raiz e o TTFT triplica. Fixar a sessão mantém a
         # cache quente E dá continuidade à conversa entre carregamentos no botão.
         self.fixed_session = bool(config.get("fixed_session", True))
+        # Mandar o histórico local é redundante com a sessão do Hermes.
+        self.send_history = bool(config.get("send_history", False))
         # A sessão fixa mantém o prefill quente, mas o histórico cresce a cada
         # turno e o TTFT deriva com o tempo. Rodar a sessão depois de um
         # intervalo de silêncio mantém a conversa quente durante um diálogo
@@ -114,6 +116,15 @@ class LLMProvider(LLMProviderBase):
                 continue
             msgs.append({"role": role, "content": content})
 
+        # O gateway do Hermes guarda a sessão (comprovado: mandou-se uma mensagem
+        # só e ele lembrou-se do número dito antes). Mandar o histórico todo é
+        # pagar duas vezes — e cresce a cada turno. Por omissão vai só o system
+        # prompt e a última mensagem do utilizador.
+        if not self.send_history:
+            system = [m for m in msgs if m["role"] == "system"][:1]
+            user = [m for m in msgs if m["role"] == "user"][-1:]
+            msgs = system + user
+
         if msgs and msgs[0]["role"] == "system":
             msgs[0] = {
                 "role": "system",
@@ -139,6 +150,14 @@ class LLMProvider(LLMProviderBase):
         }
         if self.temperature is not None:
             body["temperature"] = float(self.temperature)
+
+        # Visivel no log: quantas mensagens e quantos caracteres vao por turno.
+        # Sem isto o custo escondido do historico nao se ve.
+        chars = sum(len(m.get("content") or "") for m in body["messages"])
+        logger.bind(tag=TAG).info(
+            f"payload: {len(body['messages'])} msgs, {chars} chars "
+            f"(histórico {'ON' if self.send_history else 'OFF'})"
+        )
 
         extra_headers = {}
         if self.fixed_session:
