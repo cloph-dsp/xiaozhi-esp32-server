@@ -1081,11 +1081,21 @@ class ConnectionHandler:
         """
         norm = self._normalize_cmd(query or "")
         self.logger.bind(tag=TAG).debug(f"local cmd? {norm!r}")
-        if not norm or len(norm.split()) > self._MAX_CMD_WORDS:
+        if not norm:
             return False
-        if norm.endswith(self._DORMANT_TAILS):
-            want, reply = True, "Fico em silêncio. Carrega no Vol+ para me acordares."
-        elif norm.endswith(self._AWAKE_TAILS):
+        words = norm.split()
+        if len(words) > self._MAX_CMD_WORDS:
+            return False
+        # «hermes dorme» é a frase canónica. O imperativo seco («dorme»,
+        # «cala-te») também passa, mas só se for curto — senão uma frase normal
+        # como «o meu gato dorme» desligava o microfone.
+        addressed = "hermes" in words
+        if norm.endswith(self._DORMANT_TAILS) and (addressed or len(words) <= 3):
+            # Silencioso de propósito: o efeito é só fechar o ouvido. O LED a
+            # apagar é a confirmação — falar aqui seria responder com a boca ao
+            # mesmo comando que manda calar.
+            want, reply = True, None
+        elif norm.endswith(self._AWAKE_TAILS) and (addressed or len(words) <= 3):
             want, reply = False, "Estou de volta."
         else:
             return False
@@ -1108,33 +1118,42 @@ class ConnectionHandler:
             self.logger.bind(tag=TAG).warning(f"set_dormant falhou: {e}")
             return False
 
-        sid = str(uuid.uuid4().hex)
-        self.sentence_id = sid
-        # Mesma sequência do fluxo normal: FIRST(ACTION) abre a frase, o texto
-        # vai como MIDDLE/TEXT e LAST(ACTION) fecha e faz flush. (LAST com TEXT
-        # e sem conteúdo rebentava o _get_segment_text com None.)
-        self.tts.tts_text_queue.put(
-            TTSMessageDTO(
-                sentence_id=sid,
-                sentence_type=SentenceType.FIRST,
-                content_type=ContentType.ACTION,
+        # Só fala quando há resposta. Sem isto o comando que manda calar
+        # respondia com voz, o que é absurdo e ainda reabria o mic no seguimento.
+        if reply:
+            sid = str(uuid.uuid4().hex)
+            self.sentence_id = sid
+            # Mesma sequência do fluxo normal: FIRST(ACTION) abre a frase, o texto
+            # vai como MIDDLE/TEXT e LAST(ACTION) fecha e faz flush. (LAST com TEXT
+            # e sem conteúdo rebentava o _get_segment_text com None.)
+            self.tts.tts_text_queue.put(
+                TTSMessageDTO(
+                    sentence_id=sid,
+                    sentence_type=SentenceType.FIRST,
+                    content_type=ContentType.ACTION,
+                )
             )
-        )
-        self.tts.tts_text_queue.put(
-            TTSMessageDTO(
-                sentence_id=sid,
-                sentence_type=SentenceType.MIDDLE,
-                content_type=ContentType.TEXT,
-                content_detail=reply,
+            self.tts.tts_text_queue.put(
+                TTSMessageDTO(
+                    sentence_id=sid,
+                    sentence_type=SentenceType.MIDDLE,
+                    content_type=ContentType.TEXT,
+                    content_detail=reply,
+                )
             )
-        )
-        self.tts.tts_text_queue.put(
-            TTSMessageDTO(
-                sentence_id=sid,
-                sentence_type=SentenceType.LAST,
-                content_type=ContentType.ACTION,
+            self.tts.tts_text_queue.put(
+                TTSMessageDTO(
+                    sentence_id=sid,
+                    sentence_type=SentenceType.LAST,
+                    content_type=ContentType.ACTION,
+                )
             )
-        )
+        else:
+            # Sem resposta falada o device ficaria preso em Speaking à espera do
+            # "tts stop" — enviá-lo à mão fecha o estado.
+            from core.handle.sendAudioHandle import send_tts_message
+
+            asyncio.run_coroutine_threadsafe(send_tts_message(self, "stop", None), self.loop)
         self.logger.bind(tag=TAG).info(f"comando local: dormir={want}")
         return True
 
