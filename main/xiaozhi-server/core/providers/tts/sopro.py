@@ -18,6 +18,7 @@ Config (config.yaml, secção TTS / SoproTTS):
 import audioop
 
 import numpy as np
+from scipy.signal import butter, sosfilt
 import json
 import time
 import urllib.request
@@ -28,23 +29,57 @@ from core.providers.tts.dto.dto import InterfaceType, SentenceType
 from core.utils.tts import MarkdownCleaner
 
 TAG = __name__
-_COMP_DRIVE = 2.0   # compressão do TTS (ver _comprimir)
 logger = setup_logging()
 
 
-def _comprimir(pcm: bytes) -> bytes:
-    """Compressão suave para o altifalante pequeno.
+class _CompressorMultibanda:
+    """Compressão por bandas para o altifalante pequeno.
 
-    O Sopro sai com pico a -2 dBFS mas RMS a -17 dB: soa baixo porque a fala tem
-    muito pico e pouca energia média. tanh com drive 2 dá ~+6 dB nas partes
-    baixas e limita os picos sem cortar (é uma curva, não um clamp). Sem estado,
-    por isso não cria descontinuidades entre chunks.
+    Medido no áudio real do Sopro: 89% da energia estava abaixo de 300 Hz — que
+    um altifalante pequeno não reproduz e que ocupava todo o headroom. Aqui:
+
+    - high-pass a 160 Hz: tira o que não se ouve e liberta margem;
+    - graves (160-300) comprimidos com força, médios (300-3k) quase lineares,
+      agudos (>3k) com presença a mais — o ouvido é sensível onde o altifalante
+      é eficiente;
+    - limitador tanh no fim para nunca passar de 1.0.
+
+    Tem estado nos filtros (por banda), por isso é preciso `reset()` no início de
+    cada frase — sem isso os filtros arrastam o fim da frase anterior.
     """
-    if not pcm:
-        return pcm
-    x = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-    y = np.tanh(x * _COMP_DRIVE) / np.tanh(_COMP_DRIVE)
-    return (y * 32767.0).astype(np.int16).tobytes()
+
+    HPF_HZ = 160
+    MID_HZ = 300
+    HIGH_HZ = 3000
+    DRIVE_LOW, DRIVE_MID, DRIVE_HIGH = 2.2, 1.2, 2.6
+    MAKEUP = 2.2   # usa o headroom que o high-pass libertou
+
+    def __init__(self, fs: int = 16000):
+        self.hp = butter(4, self.HPF_HZ, "highpass", fs=fs, output="sos")
+        self.lp = butter(4, self.MID_HZ, "lowpass", fs=fs, output="sos")
+        self.hi = butter(4, self.HIGH_HZ, "highpass", fs=fs, output="sos")
+        self.reset()
+
+    def reset(self) -> None:
+        self.zi_hp = np.zeros((self.hp.shape[0], 2))
+        self.zi_lp = np.zeros((self.lp.shape[0], 2))
+        self.zi_hi = np.zeros((self.hi.shape[0], 2))
+
+    def process(self, pcm: bytes) -> bytes:
+        if not pcm:
+            return pcm
+        x = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        y, self.zi_hp = sosfilt(self.hp, x, zi=self.zi_hp)
+        low, self.zi_lp = sosfilt(self.lp, y, zi=self.zi_lp)
+        high, self.zi_hi = sosfilt(self.hi, y, zi=self.zi_hi)
+        mid = y - low - high
+        out = np.zeros_like(x)
+        for banda, drive in zip(
+            (low, mid, high), (self.DRIVE_LOW, self.DRIVE_MID, self.DRIVE_HIGH)
+        ):
+            out += np.tanh(banda * drive) / np.tanh(drive)
+        out = np.tanh(out * self.MAKEUP) / np.tanh(self.MAKEUP) * 0.98
+        return (np.clip(out, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
 
 
 class TTSProvider(TTSProviderBase):
@@ -96,6 +131,14 @@ class TTSProvider(TTSProviderBase):
         carry = b""
         frames = 0
 
+        # Compressor por bandas, com a taxa de saída do codec. Reset no inicio de
+        # cada frase: os filtros têm memória e arrastariam o fim da anterior.
+        fs = self.conn.sample_rate
+        if getattr(self, "_comp", None) is None or getattr(self, "_comp_fs", 0) != fs:
+            self._comp = _CompressorMultibanda(fs)
+            self._comp_fs = fs
+        self._comp.reset()
+
         try:
             resp = self._post(self.stream_url, text)
         except Exception as exc:  # noqa: BLE001
@@ -122,7 +165,7 @@ class TTSProvider(TTSProviderBase):
                         chunk, 2, 1, self.src_rate, self.conn.sample_rate, state
                     )
                     if pcm:
-                        pcm = _comprimir(pcm)
+                        pcm = self._comp.process(pcm)
                         self.opus_encoder.encode_pcm_to_opus_stream(pcm, False, emit)
                         frames += 1
                         if first_frame_at is None:
