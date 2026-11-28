@@ -124,6 +124,12 @@ class LLMProvider(LLMProviderBase):
         return msgs
 
     # ---------------------------------------------------------------- streaming
+    def reset_session(self) -> None:
+        """Forca sessao nova no proximo turno (usado quando a conversa expira)."""
+        self._session_epoch += 1
+        self._last_turn_at = 0.0
+        logger.bind(tag=TAG).info(f"sessao reiniciada pelo TTL da conversa (epoch {self._session_epoch})")
+
     def response(self, session_id, dialogue, **kwargs) -> Generator[str, None, None]:
         body = {
             "model": self.model_name,

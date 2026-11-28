@@ -164,6 +164,7 @@ class ConnectionHandler:
 
         # llm相关变量
         self.dialogue = Dialogue()
+        self._last_dialogue_at = 0.0   # ultimo turno, para o TTL da conversa
 
         # tts相关变量
         self.sentence_id = None
@@ -1203,6 +1204,28 @@ class ConnectionHandler:
         self.logger.bind(tag=TAG).info(f"comando local: dormir={want}")
         return True
 
+    def _maybe_reset_dialogue(self) -> None:
+        """Comeca conversa nova depois de uma pausa longa.
+
+        A sessao do Hermes roda pelo session_ttl, mas o historico local ia
+        sempre nas `messages` — o modelo continuava a ver a conversa antiga. Sem
+        isto, "ha mais de uma hora" nunca era uma conversa do zero.
+        """
+        ttl = int(self.config.get("dialogue_ttl_s", 3600))
+        if ttl <= 0:
+            return
+        now = time.time()
+        if self._last_dialogue_at and now - self._last_dialogue_at > ttl:
+            pausa = int(now - self._last_dialogue_at)
+            self.dialogue = Dialogue()
+            reset = getattr(self.llm, "reset_session", None)
+            if callable(reset):
+                reset()
+            self.logger.bind(tag=TAG).info(
+                f"conversa nova: {pausa}s de pausa (limite {ttl}s)"
+            )
+        self._last_dialogue_at = now
+
     def chat(self, query, depth=0, speaker=None):
         # speaker: 本轮声纹身份快照，随工具调用下传
         # 保存当前任务的sentence_id到局部变量，避免被新任务覆盖
@@ -1211,6 +1234,9 @@ class ConnectionHandler:
         # Comandos de controlo do device resolvidos localmente, sem LLM: o
         # gateway do Hermes é um agente e ignora `tools` do cliente, por isso um
         # pedido de "dorme" nunca chegaria ao MCP do device por function calling.
+        if depth == 0:
+            self._maybe_reset_dialogue()
+
         if query and depth == 0 and self._is_asr_hallucination(query):
             self.logger.bind(tag=TAG).info(f"ASR alucinou em silêncio, turno ignorado: {query!r}")
             return
