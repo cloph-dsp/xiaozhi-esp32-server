@@ -30,6 +30,10 @@ TAG = __name__
 logger = setup_logging()
 
 
+class _Aborted(Exception):
+    """Interrupção do utilizador: desenrola a síntese a meio."""
+
+
 class TTSProviderBase(ABC):
     def __init__(self, config, delete_audio_file):
         self.interface_type = InterfaceType.NON_STREAM
