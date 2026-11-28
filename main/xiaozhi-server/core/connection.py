@@ -1072,7 +1072,7 @@ class ConnectionHandler:
     )
     _DORMANT_TAILS = (
         "dorme", "dorme te", "dormir", "dorme agora", "dormir agora",
-        "vai dormir", "vou dormir", "cala te", "cala", "calar", "silencio", "silêncio",
+        "vai dormir", "vou dormir", "cala te", "calar te", "cala", "calar", "silencio", "silêncio",
         "desliga o ouvido", "para de ouvir", "para de responder", "desliga o micro",
         "sleep",
     )
@@ -1081,6 +1081,9 @@ class ConnectionHandler:
     # para a raiz apanha as variantes sem alargar a lista palavra a palavra.
     _DORMANT_STEMS = ("dorm",)
     _MAX_CMD_WORDS = 5
+    # Frase terminada numa palavra de comando: até 8 palavras («boa, pode
+    # dormir, se dorme») ou o comando nunca dispara em linguagem natural.
+    _MAX_CMD_WORDS_TAIL = 8
 
     @staticmethod
     def _normalize_cmd(text: str) -> str:
@@ -1096,6 +1099,41 @@ class ConnectionHandler:
             return True
         return any(marker in t for marker in cls._ASR_HALLUCINATIONS)
 
+    @classmethod
+    def _match_local_command(cls, query: str):
+        """Devolve "dormant", "awake" ou None. Puro, para poder ser testado.
+
+        Regra em três degraus, para aceitar linguagem natural sem desligar o
+        microfone a meio de uma conversa:
+          1. até 3 palavras -> «dorme», «pode dormir», «cala-te»
+          2. com «hermes» ou um modal («pode», «quero», «vai») -> até 8 palavras
+          3. negação («não quero dormir») -> nada
+        """
+        norm = cls._normalize_cmd(query or "")
+        if not norm:
+            return None
+        words = norm.split()
+        if len(words) > cls._MAX_CMD_WORDS_TAIL:
+            return None
+        negated = any(w in ("nao", "não", "nunca", "nem") for w in words)
+        if negated:
+            return None
+        addressed = "hermes" in words
+        modal = any(w in ("pode", "podes", "quero", "queres", "vai", "vou",
+                          "deixa", "deixar", "favor") for w in words)
+        short = len(words) <= 3
+        allowed = short or addressed or modal
+        if not allowed:
+            return None
+        # Raiz "dorm": só como primeira palavra e em frase curta — «dorme»,
+        # «dormo», «dormes», «dorme-te». Não apanha «não consigo dormir».
+        stem_hit = bool(words) and words[0].startswith(cls._DORMANT_STEMS) and short
+        if norm.endswith(cls._DORMANT_TAILS) or stem_hit:
+            return "dormant"
+        if norm.endswith(cls._AWAKE_TAILS):
+            return "awake"
+        return None
+
     def _handle_local_command(self, query: str) -> bool:
         """Trata comandos de dormir/acordar chamando o MCP do device.
 
@@ -1103,28 +1141,11 @@ class ConnectionHandler:
         """
         norm = self._normalize_cmd(query or "")
         self.logger.bind(tag=TAG).debug(f"local cmd? {norm!r}")
-        if not norm:
+        command = self._match_local_command(query or "")
+        if command is None:
             return False
+        want, reply = (True, None) if command == "dormant" else (False, "Estou de volta.")
         words = norm.split()
-        if len(words) > self._MAX_CMD_WORDS:
-            return False
-        # «hermes dorme» é a frase canónica. O imperativo seco («dorme»,
-        # «cala-te») também passa, mas só se for curto — senão uma frase normal
-        # como «o meu gato dorme» desligava o microfone.
-        addressed = "hermes" in words
-        # Raiz "dorm" só como primeira palavra e em frase curta: evita apanhar
-        # frases como «não consigo dormir» (a palavra tem de abrir o comando).
-        stem_hit = bool(words) and words[0].startswith(self._DORMANT_STEMS) and len(words) <= 3
-        if (norm.endswith(self._DORMANT_TAILS) or stem_hit) and (addressed or len(words) <= 3):
-            # Silencioso de propósito: o efeito é só fechar o ouvido. O LED a
-            # apagar é a confirmação — falar aqui seria responder com a boca ao
-            # mesmo comando que manda calar.
-            want, reply = True, None
-        elif norm.endswith(self._AWAKE_TAILS) and (addressed or len(words) <= 3):
-            want, reply = False, "Estou de volta."
-        else:
-            return False
-
         if getattr(self, "func_handler", None) is None:
             self.logger.bind(tag=TAG).warning("sem func_handler: comando local ignorado")
             return False
