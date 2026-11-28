@@ -16,6 +16,8 @@ Config (config.yaml, secção TTS / SoproTTS):
 """
 
 import audioop
+
+import numpy as np
 import json
 import time
 import urllib.request
@@ -26,7 +28,23 @@ from core.providers.tts.dto.dto import InterfaceType, SentenceType
 from core.utils.tts import MarkdownCleaner
 
 TAG = __name__
+_COMP_DRIVE = 2.0   # compressão do TTS (ver _comprimir)
 logger = setup_logging()
+
+
+def _comprimir(pcm: bytes) -> bytes:
+    """Compressão suave para o altifalante pequeno.
+
+    O Sopro sai com pico a -2 dBFS mas RMS a -17 dB: soa baixo porque a fala tem
+    muito pico e pouca energia média. tanh com drive 2 dá ~+6 dB nas partes
+    baixas e limita os picos sem cortar (é uma curva, não um clamp). Sem estado,
+    por isso não cria descontinuidades entre chunks.
+    """
+    if not pcm:
+        return pcm
+    x = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    y = np.tanh(x * _COMP_DRIVE) / np.tanh(_COMP_DRIVE)
+    return (y * 32767.0).astype(np.int16).tobytes()
 
 
 class TTSProvider(TTSProviderBase):
@@ -104,6 +122,7 @@ class TTSProvider(TTSProviderBase):
                         chunk, 2, 1, self.src_rate, self.conn.sample_rate, state
                     )
                     if pcm:
+                        pcm = _comprimir(pcm)
                         self.opus_encoder.encode_pcm_to_opus_stream(pcm, False, emit)
                         frames += 1
                         if first_frame_at is None:
