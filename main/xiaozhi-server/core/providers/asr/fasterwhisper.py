@@ -80,6 +80,13 @@ class ASRProvider(ASRProviderBase):
         pcm = artifacts.pcm_bytes
         audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
 
+        # Abaixo disto não há fala possível: evita pagar ~1,9 s (o custo fixo da
+        # janela de 30 s do Whisper) para transcrever um estalido.
+        dur_in = len(pcm) / 2 / 16000
+        if dur_in < 0.3:
+            logger.bind(tag=TAG).info(f"ASR ignorado: áudio de {dur_in:.2f}s")
+            return "", artifacts.file_path
+
         t0 = time.time()
         try:
             segments, info = await asyncio.to_thread(

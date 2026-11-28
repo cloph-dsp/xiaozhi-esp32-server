@@ -115,6 +115,11 @@ class TTSProviderBase(ABC):
         )
 
     def handle_opus(self, opus_data: bytes):
+        # Sem isto, uma resposta abortada continuava a ser sintetizada do
+        # princípio ao fim: medido, 23,7 s de áudio (414 chunks) a queimar CPU
+        # depois do abort, e o turno seguinte a pagar 16,6 s em vez de 1,7 s.
+        if getattr(self.conn, "client_abort", False):
+            raise _Aborted()
         logger.bind(tag=TAG).debug(f"推送数据到队列里面帧数～～ {len(opus_data)}")
         self.tts_audio_queue.put((SentenceType.MIDDLE, opus_data, None, getattr(self, 'current_sentence_id', None)))
 
@@ -402,6 +407,14 @@ class TTSProviderBase(ABC):
                         (message.sentence_type, [], message.content_detail, message.sentence_id)
                     )
 
+            except _Aborted:
+                # Utilizador interrompeu: deitar fora o resto do texto em fila.
+                while True:
+                    try:
+                        self.tts_text_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                continue
             except queue.Empty:
                 continue
             except Exception as e:
