@@ -5,6 +5,8 @@ import json
 import re
 import uuid
 import time
+import unicodedata
+from datetime import datetime
 import queue
 import asyncio
 import threading
@@ -1135,6 +1137,75 @@ class ConnectionHandler:
             return "awake"
         return None
 
+    @classmethod
+    def _match_volume_command(cls, query: str):
+        """Comandos de volume, resolvidos sem LLM. Devolve o valor 0-100 ou None."""
+        norm = cls._normalize_cmd(query or "")
+        if not norm:
+            return None
+        words = norm.split()
+        if len(words) > 5:
+            return None
+        m = re.search(r"\bvolume\s+(?:a\s+|para\s+|em\s+)?(\d{1,3})\b", norm)
+        if m:
+            return max(0, min(100, int(m.group(1))))
+        if norm.endswith(("volume no maximo", "volume maximo", "volume a cem")):
+            return 100
+        if norm.endswith(("silencia", "silenciar", "mudo", "volume a zero", "volume zero")):
+            return 0
+        return None
+
+    @staticmethod
+    def _sem_acentos(text: str) -> str:
+        return "".join(
+            c for c in unicodedata.normalize("NFD", text)
+            if unicodedata.category(c) != "Mn"
+        )
+
+    @classmethod
+    def _match_time_query(cls, query: str) -> bool:
+        """«que horas são» — resposta local, sem LLM."""
+        plain = cls._sem_acentos(cls._normalize_cmd(query or ""))
+        return bool(re.search(r"\bque horas (sao|e)\b", plain)) or plain in (
+            "horas", "diz as horas", "diz me as horas", "que hora e",
+        )
+
+    def _handle_local_volume(self, volume: int) -> bool:
+        if getattr(self, "func_handler", None) is None:
+            return False
+        try:
+            data = {
+                "name": "self.audio_speaker.set_volume",
+                "id": f"local-{uuid.uuid4().hex[:8]}",
+                "arguments": json.dumps({"volume": volume}),
+            }
+            future = asyncio.run_coroutine_threadsafe(
+                self.func_handler.handle_llm_function_call(self, data), self.loop
+            )
+            future.result(timeout=5)
+        except Exception as e:
+            self.logger.bind(tag=TAG).warning(f"set_volume falhou: {e}")
+            return False
+        self.logger.bind(tag=TAG).info(f"volume local: {volume}")
+        return True
+
+    def _speak_local(self, text: str) -> None:
+        """Fala sem passar pelo LLM (mesma sequência do fluxo normal)."""
+        sid = str(uuid.uuid4().hex)
+        self.sentence_id = sid
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(sentence_id=sid, sentence_type=SentenceType.FIRST,
+                          content_type=ContentType.ACTION)
+        )
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(sentence_id=sid, sentence_type=SentenceType.MIDDLE,
+                          content_type=ContentType.TEXT, content_detail=text)
+        )
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(sentence_id=sid, sentence_type=SentenceType.LAST,
+                          content_type=ContentType.ACTION)
+        )
+
     def _handle_local_command(self, query: str) -> bool:
         """Trata comandos de dormir/acordar chamando o MCP do device.
 
@@ -1240,6 +1311,15 @@ class ConnectionHandler:
         if query and depth == 0 and self._is_asr_hallucination(query):
             self.logger.bind(tag=TAG).info(f"ASR alucinou em silêncio, turno ignorado: {query!r}")
             return
+
+        if query and depth == 0:
+            volume = self._match_volume_command(query)
+            if volume is not None and self._handle_local_volume(volume):
+                return
+            if self._match_time_query(query):
+                agora = datetime.now().strftime("%H:%M")
+                self._speak_local(f"São {agora}.")
+                return
 
         if query and depth == 0 and self._handle_local_command(query):
             return
