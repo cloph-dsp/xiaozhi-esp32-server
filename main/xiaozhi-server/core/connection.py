@@ -2,6 +2,7 @@ import os
 import sys
 import copy
 import json
+import random
 import re
 import uuid
 import time
@@ -172,6 +173,10 @@ class ConnectionHandler:
         self.sentence_id = None
         # 处理TTS响应没有文本返回
         self.tts_MessageText = ""
+        # Frases de espera (filler): sid que já produziu áudio real, e cache de
+        # frames Opus pré-renderizados por (sample_rate, texto).
+        self._audio_emitted_sid = None
+        self._filler_frames = {}
 
         # iot相关变量
         self.iot_descriptors = {}
@@ -611,9 +616,12 @@ class ConnectionHandler:
             if self.tts is None:
                 self.tts = self._initialize_tts()
             # 打开语音合成通道
-            asyncio.run_coroutine_threadsafe(
+            fut = asyncio.run_coroutine_threadsafe(
                 self.tts.open_audio_channels(self), self.loop
             )
+            # Pré-renderiza as frases de espera só depois de o encoder existir
+            # (antes havia corrida e o 1.º filler falhava sem encoder).
+            fut.add_done_callback(lambda _f: self._preparar_fillers())
             if self.need_bind:
                 self.bind_completed_event.set()
                 return
@@ -1206,6 +1214,56 @@ class ConnectionHandler:
                           content_type=ContentType.ACTION)
         )
 
+    # Frases de espera pré-renderizadas. O LLM demora 1,7–4,6 s e o silêncio
+    # parece avaria; estas tocam como áudio já codificado, à margem do thread de
+    # TTS, para não atrasarem a resposta verdadeira. Só disparam se o turno ainda
+    # não produziu som aos 700 ms.
+    _FILLERS = ("Deixa-me ver.", "Hmm, deixa ver…", "Um momento.")
+
+    def _preparar_fillers(self) -> None:
+        """Renderiza as frases de espera uma vez por ligação, em segundo plano."""
+        def _render():
+            for texto in self._FILLERS:
+                try:
+                    frames = self._render_filler(texto)
+                    if frames:
+                        self._filler_frames[(self.sample_rate, texto)] = frames
+                except Exception as e:  # noqa: BLE001
+                    self.logger.bind(tag=TAG).warning(f"filler '{texto}' falhou: {e}")
+            self.logger.bind(tag=TAG).info(
+                f"fillers prontos: {len(self._filler_frames)} a {self.sample_rate} Hz"
+            )
+
+        threading.Thread(target=_render, daemon=True).start()
+
+    def _render_filler(self, texto: str):
+        """Sintetiza sem tocar no caminho real (fila própria, cópia do provider)."""
+        tmp = copy.copy(self.tts)
+        tmp.conn = self
+        tmp.tts_audio_queue = queue.Queue()
+        frames = []
+        tmp.to_tts_stream(texto, opus_handler=frames.append)
+        return frames
+
+    def _fire_filler(self, sid: str) -> None:
+        try:
+            if self.client_abort or self.sentence_id != sid:
+                return
+            if self._audio_emitted_sid == sid:
+                return
+            opcoes = [v for k, v in self._filler_frames.items() if k[0] == self.sample_rate]
+            if not opcoes:
+                return
+            frames = random.choice(opcoes)
+            # sentence_id None: o filtro de turno em sendAudioMessage não o
+            # rejeita, e não marca o turno como «já tem áudio».
+            self.tts.tts_audio_queue.put((SentenceType.FIRST, None, "", None))
+            for f in frames:
+                self.tts.tts_audio_queue.put((SentenceType.MIDDLE, f, None, None))
+            self.logger.bind(tag=TAG).info(f"filler falado ({len(frames)} frames)")
+        except Exception as e:  # noqa: BLE001
+            self.logger.bind(tag=TAG).warning(f"filler falhou: {e}")
+
     def _handle_local_command(self, query: str) -> bool:
         """Trata comandos de dormir/acordar chamando o MCP do device.
 
@@ -1339,6 +1397,9 @@ class ConnectionHandler:
                     content_type=ContentType.ACTION,
                 )
             )
+            # Filler: se em 700 ms não houver som, toca uma frase de espera.
+            self._audio_emitted_sid = None
+            threading.Timer(0.7, self._fire_filler, args=(current_sentence_id,)).start()
         else:
             # 递归调用时，使用当前的sentence_id
             current_sentence_id = self.sentence_id

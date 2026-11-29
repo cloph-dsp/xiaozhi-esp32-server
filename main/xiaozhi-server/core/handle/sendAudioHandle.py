@@ -41,6 +41,9 @@ async def sendAudioMessage(conn: "ConnectionHandler", sentenceType, audios, text
             await send_tts_message(conn, "sentence_start", text)
 
     await sendAudio(conn, audios)
+    # Marca que este turno já produziu som — cancela o filler pendente.
+    if audios and sentence_id is not None:
+        conn._audio_emitted_sid = sentence_id
     # 发送句子开始消息
     if sentenceType is not SentenceType.MIDDLE:
         conn.logger.bind(tag=TAG).info(f"发送音频消息: {sentenceType}, {text}")

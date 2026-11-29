@@ -332,6 +332,30 @@ class TTSProviderBase(ABC):
         )
         self.audio_play_priority_thread.start()
 
+        # Watchdog: se algum destes threads morrer, fecha a ligação. Sem isto, um
+        # thread morto deixa o device com LED e silêncio até alguém olhar.
+        threading.Thread(target=self._watchdog, args=(conn,), daemon=True).start()
+
+    def _watchdog(self, conn) -> None:
+        while not conn.stop_event.wait(5):
+            mortos = [
+                nome
+                for nome, t in (
+                    ("tts_text", self.tts_priority_thread),
+                    ("audio_play", self.audio_play_priority_thread),
+                )
+                if not t.is_alive()
+            ]
+            if mortos:
+                logger.bind(tag=TAG).error(
+                    f"watchdog: thread(s) morto(s) {mortos}; a fechar para o device reconectar"
+                )
+                try:
+                    asyncio.run_coroutine_threadsafe(conn.close(), conn.loop)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+
     def store_tts_text(self, sentence_id, text):
         """存储指定 sentence_id 对应的文本，用于流式TTS获取正确的字幕文本
 
