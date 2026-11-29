@@ -177,6 +177,7 @@ class ConnectionHandler:
         # frames Opus pré-renderizados por (sample_rate, texto).
         self._audio_emitted_sid = None
         self._filler_frames = {}
+        self._last_filler = None   # para não repetir a mesma frase de espera
 
         # iot相关变量
         self.iot_descriptors = {}
@@ -1218,7 +1219,13 @@ class ConnectionHandler:
     # parece avaria; estas tocam como áudio já codificado, à margem do thread de
     # TTS, para não atrasarem a resposta verdadeira. Só disparam se o turno ainda
     # não produziu som aos 700 ms.
-    _FILLERS = ("Deixa-me ver.", "Hmm, deixa ver…", "Um momento.")
+    _FILLERS = (
+        "Deixa-me ver.",
+        "Hmm, deixa ver…",
+        "Um momento.",
+        "Deixa-me pensar.",
+        "Já vejo.",
+    )
 
     def _preparar_fillers(self) -> None:
         """Renderiza as frases de espera uma vez por ligação, em segundo plano."""
@@ -1251,10 +1258,18 @@ class ConnectionHandler:
                 return
             if self._audio_emitted_sid == sid:
                 return
-            opcoes = [v for k, v in self._filler_frames.items() if k[0] == self.sample_rate]
+            # Nunca repetir a mesma frase duas vezes seguidas: a repetição é o
+            # que faz soar a máquina.
+            opcoes = [
+                (k, v) for k, v in self._filler_frames.items()
+                if k[0] == self.sample_rate and k[1] != self._last_filler
+            ]
+            if not opcoes:
+                opcoes = [k for k in self._filler_frames.items() if k[0][0] == self.sample_rate]
             if not opcoes:
                 return
-            frames = random.choice(opcoes)
+            chave, frames = random.choice(opcoes)
+            self._last_filler = chave[1]
             # sentence_id None: o filtro de turno em sendAudioMessage não o
             # rejeita, e não marca o turno como «já tem áudio».
             self.tts.tts_audio_queue.put((SentenceType.FIRST, None, "", None))
